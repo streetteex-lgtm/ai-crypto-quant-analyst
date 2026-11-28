@@ -5,7 +5,7 @@ import plotly.graph_objects as go
 import ccxt
 from datetime import datetime, timezone
 
-APP_VERSION = "V6.0"
+APP_VERSION = "V7.0"
 COINS = {
     "BTC": ["BTC/USDT:USDT", "BTC/USDT"],
     "ETH": ["ETH/USDT:USDT", "ETH/USDT"],
@@ -14,10 +14,10 @@ COINS = {
 }
 REQUIRED = ["timestamp", "open", "high", "low", "close", "volume"]
 
-st.set_page_config(page_title="AI Crypto Quant Analyst V6", page_icon="📊", layout="wide")
-st.title("AI Crypto Quant Analyst V6 — Adaptive Balanced")
+st.set_page_config(page_title="AI Crypto Quant Analyst V7", page_icon="📊", layout="wide")
+st.title("AI Crypto Quant Analyst V7 — Adaptive Balanced")
 st.caption("Futures-style simulation only | OKX public OHLCV | 15m execution + confirmed 1H trend | Backtest & Paper Trading")
-st.info("V6 เป็นเครื่องมือศึกษาและจำลอง Futures เท่านั้น ไม่มี API key และไม่มีการส่งคำสั่งซื้อขายจริงหรือเชื่อมบัญชีซื้อขาย")
+st.info("V7 เป็นเครื่องมือศึกษาและจำลองเท่านั้น ไม่มี API key ไม่มีการส่งคำสั่งซื้อขายจริง และไม่เชื่อมบัญชีซื้อขาย")
 
 with st.sidebar:
     st.header("ตั้งค่าการจำลอง")
@@ -26,13 +26,13 @@ with st.sidebar:
     fee_pct = st.number_input("ค่าธรรมเนียมต่อข้าง (%)", 0.0, 1.0, 0.05, 0.01)
     slippage_pct = st.number_input("Slippage ต่อข้าง (%)", 0.0, 1.0, 0.03, 0.01)
     initial_cash = st.number_input("เงินทุนจำลอง (USDT)", 100.0, 1_000_000.0, 10000.0, 500.0)
-    leverage = st.select_slider("Leverage จำลอง", options=[1.0, 1.5, 2.0, 3.0, 5.0], value=2.0)
+    leverage = st.select_slider("Leverage จำลอง", options=[1.0, 1.5, 2.0, 3.0, 5.0], value=1.0)
     risk_pct = st.slider("ความเสี่ยงต่อรายการ (% Equity)", 0.25, 1.5, 0.50, 0.25)
     rr = st.slider("Risk / Reward", 1.25, 3.0, 2.0, 0.25)
     margin_cap_pct = st.slider("Initial margin cap (% Equity)", 10, 60, 35, 5)
     mmr_pct = st.number_input("Maintenance margin สมมติ (%)", 0.1, 5.0, 0.5, 0.1)
     funding_8h_bps = st.number_input("Funding rate สมมติ ต่อ 8 ชม. (bps; บวก = Long จ่าย)", -100.0, 100.0, 0.0, 0.5)
-    st.caption("Balanced defaults: 2x, risk 0.5%, SL 1.5 ATR, score ≥ 5/6. Funding เป็นสมมติฐานที่ผู้ใช้กำหนด ไม่ใช่อัตราสดจาก OKX")
+    st.caption("ค่าเริ่มต้นจำลอง 1x (ปรับได้), risk 0.5%, SL 1.5 ATR; คะแนนเข้าเปลี่ยนตาม volatility regime. Funding เป็นสมมติฐาน ไม่ใช่อัตราสดจาก OKX")
 
 @st.cache_data(ttl=180, show_spinner=False)
 def fetch_okx_history(coin_name, timeframe, days):
@@ -131,26 +131,40 @@ def make_hourly_from_15m(df):
     return hourly
 
 def build_signals(df15, df1h):
+    """Adaptive Balanced rules. All rolling volatility thresholds use prior bars only."""
     a = indicators(df15)
     h = indicators(df1h)[["timestamp", "close", "ema50", "ema200", "adx"]].rename(
         columns={"close":"h_close", "ema50":"h_ema50", "ema200":"h_ema200", "adx":"h_adx"})
-    # The 1H bar timestamp is its opening time; use it only after its full close.
+    # A 1H candle is usable only after its close time.
     h["timestamp"] = h.timestamp + pd.Timedelta(hours=1)
     a = pd.merge_asof(a.sort_values("timestamp"), h.sort_values("timestamp"), on="timestamp", direction="backward")
     a["trend_up"] = (a.h_ema50 > a.h_ema200) & (a.h_close > a.h_ema200) & (a.h_adx >= 16)
     a["trend_down"] = (a.h_ema50 < a.h_ema200) & (a.h_close < a.h_ema200) & (a.h_adx >= 16)
-    a["regime"] = np.select([a.trend_up, a.trend_down, a.adx < 16], ["UPTREND", "DOWNTREND", "RANGE"], default="MIXED")
+    a["market_regime"] = np.select([a.trend_up, a.trend_down, a.adx < 16], ["UPTREND", "DOWNTREND", "RANGE"], default="MIXED")
+    # Dynamic ATR% rank: compare current volatility with the trailing distribution excluding current bar.
+    hist = a.atr_pct.shift(1)
+    q20 = hist.rolling(200, min_periods=40).quantile(0.20)
+    q75 = hist.rolling(200, min_periods=40).quantile(0.75)
+    q90 = hist.rolling(200, min_periods=40).quantile(0.90)
+    a["volatility_regime"] = np.select(
+        [a.atr_pct <= q20, a.atr_pct >= q90, a.atr_pct >= q75],
+        ["LOW", "EXTREME", "HIGH"], default="NORMAL")
     a["vol_ok"] = a.volume > a.vol_sma20
-    # Balanced adaptive score: require trend alignment and at least 5 of 6 confirmations.
     a["long_score"] = (a.trend_up.astype(int) + (a.close > a.ema20).astype(int)
         + ((a.rsi >= 50)&(a.rsi <= 68)).astype(int) + (a.macd > a.macd_signal).astype(int)
         + a.vol_ok.astype(int) + (a.adx >= 18).astype(int))
     a["short_score"] = (a.trend_down.astype(int) + (a.close < a.ema20).astype(int)
         + ((a.rsi >= 32)&(a.rsi <= 50)).astype(int) + (a.macd < a.macd_signal).astype(int)
         + a.vol_ok.astype(int) + (a.adx >= 18).astype(int))
-    a["signal"] = np.select([(a.long_score >= 5)&a.trend_up&(a.adx >= 18),
-                             (a.short_score >= 5)&a.trend_down&(a.adx >= 18)], [1, -1], default=0)
+    # More selective in elevated volatility; no new entries in extreme volatility or non-trending regimes.
+    threshold = np.where(a.volatility_regime.eq("HIGH"), 6, 5)
+    eligible = a.volatility_regime.ne("EXTREME") & a.market_regime.isin(["UPTREND", "DOWNTREND"])
+    a["signal"] = np.select([
+        eligible & a.trend_up & (a.long_score >= threshold) & (a.adx >= 18),
+        eligible & a.trend_down & (a.short_score >= threshold) & (a.adx >= 18)
+    ], [1, -1], default=0)
     a["signal_label"] = np.select([a.signal == 1, a.signal == -1], ["LONG", "SHORT"], default="WAIT")
+    a["entry_threshold"] = threshold
     return a
 
 def _exit_fill_at_open(open_px, pos, fee_rate, slip_rate):
@@ -275,6 +289,17 @@ def calc_metrics(trades, equity, starting_cash):
         "Profit Factor":float(pf),"Max DD %":float(equity.drawdown_pct.min()) if not equity.empty else 0.0,
         "Trades":int(len(trades)),"Expectancy USDT":float(trades.pnl_net.mean()) if len(trades) else 0.0}
 
+def directional_metrics(trades):
+    rows = []
+    for side in ("LONG", "SHORT"):
+        t = trades[trades.side == side] if not trades.empty else pd.DataFrame()
+        wins = t.loc[t.pnl_net > 0, "pnl_net"] if not t.empty else pd.Series(dtype=float)
+        losses = t.loc[t.pnl_net < 0, "pnl_net"] if not t.empty else pd.Series(dtype=float)
+        pf = wins.sum()/abs(losses.sum()) if losses.sum() < 0 else (float("inf") if wins.sum() > 0 else 0.0)
+        rows.append({"Side": side, "Trades": len(t), "Win Rate %": (t.pnl_net.gt(0).mean()*100 if len(t) else 0.0),
+                     "Profit Factor": pf, "Net PnL (USDT)": t.pnl_net.sum() if len(t) else 0.0})
+    return pd.DataFrame(rows)
+
 def show_metrics(m):
     cols=st.columns(len(m))
     for c,(k,v) in zip(cols,m.items()):
@@ -288,7 +313,7 @@ def get_live_pair_data(name, days):
         raise ValueError(f"แท่ง 1H ที่ครบถ้วนมีเพียง {len(d1h)} แท่ง")
     return d15,d1h,symbol
 
-tabs=st.tabs(["ตลาดและสัญญาณ","Backtest","Paper Trading","คู่มือ V6"])
+tabs=st.tabs(["ตลาดและสัญญาณ","Backtest","Paper Trading","คู่มือ V7"])
 
 with tabs[0]:
     st.subheader("OKX Futures Market Scanner")
@@ -304,148 +329,221 @@ with tabs[0]:
             try:
                 d15,d1h,symbol=get_live_pair_data(name,history_days)
                 sig=build_signals(d15,d1h)
-                st.session_state[f"v6_m15_{name}"]=d15
-                st.session_state[f"v6_m1h_{name}"]=d1h
-                st.session_state[f"v6_sig_{name}"]=sig
+                st.session_state[f"v7_m15_{name}"]=d15
+                st.session_state[f"v7_m1h_{name}"]=d1h
+                st.session_state[f"v7_sig_{name}"]=sig
                 last=sig.iloc[-1]
                 rows.append({"Coin":name,"OKX instrument":symbol,"Signal":last.signal_label,
-                    "Regime":last.regime,"Score":int(max(last.long_score,last.short_score)),
-                    "RSI":round(float(last.rsi),1),"ADX":round(float(last.adx),1),
+                    "Regime":last.market_regime,"Volatility":last.volatility_regime,"Score":int(max(last.long_score,last.short_score)),
+                    "Threshold":int(last.entry_threshold),"RSI":round(float(last.rsi),1),"ADX":round(float(last.adx),1),
                     "Close":float(last.close),"Candle UTC":str(last.timestamp)})
             except Exception as e:
-                rows.append({"Coin":name,"OKX instrument":"—","Signal":"NO DATA","Regime":"—",
-                    "Score":"—","RSI":"—","ADX":"—","Close":"—","Candle UTC":str(e)})
+                rows.append({"Coin":name,"OKX instrument":"—","Signal":"NO DATA","Regime":"—","Volatility":"—",
+                    "Score":"—","Threshold":"—","RSI":"—","ADX":"—","Close":"—","Candle UTC":str(e)})
             progress.progress(n/len(targets))
-        st.session_state.v6_scan_rows=rows
-    if "v6_scan_rows" in st.session_state:
-        st.dataframe(pd.DataFrame(st.session_state.v6_scan_rows),use_container_width=True,hide_index=True)
-    if f"v6_sig_{coin}" in st.session_state:
-        sig=st.session_state[f"v6_sig_{coin}"]; last=sig.iloc[-1]
+        st.session_state.v7_scan_rows=rows
+    if "v7_scan_rows" in st.session_state:
+        st.dataframe(pd.DataFrame(st.session_state.v7_scan_rows),use_container_width=True,hide_index=True)
+    if f"v7_sig_{coin}" in st.session_state:
+        sig=st.session_state[f"v7_sig_{coin}"]; last=sig.iloc[-1]
         c1,c2,c3,c4=st.columns(4)
-        c1.metric("Signal",last.signal_label); c2.metric("Regime",last.regime)
+        c1.metric("Signal",last.signal_label); c2.metric("Regime",last.market_regime)
         c3.metric("Score",f"{int(max(last.long_score,last.short_score))}/6")
-        c4.metric("RSI / ADX",f"{last.rsi:.1f} / {last.adx:.1f}")
+        c4.metric("Volatility",last.volatility_regime)
         st.caption(f"{coin} | {last.timestamp} UTC | Close {last.close:,.8f}")
         fig=go.Figure(); fig.add_trace(go.Candlestick(x=sig.timestamp,open=sig.open,high=sig.high,low=sig.low,close=sig.close,name="15m"))
         fig.add_trace(go.Scatter(x=sig.timestamp,y=sig.ema20,name="EMA20")); fig.add_trace(go.Scatter(x=sig.timestamp,y=sig.ema50,name="EMA50"))
         fig.update_layout(height=460,xaxis_rangeslider_visible=False); st.plotly_chart(fig,use_container_width=True)
-        st.dataframe(sig[["timestamp","close","ema20","ema50","rsi","macd","adx","regime","long_score","short_score","signal_label"]].tail(30),use_container_width=True,hide_index=True)
+        st.dataframe(sig[["timestamp","close","ema20","ema50","rsi","macd","adx","market_regime","volatility_regime","long_score","short_score","signal_label"]].tail(30),use_container_width=True,hide_index=True)
     else: st.info("กดโหลดข้อมูลหรือสแกนตลาดก่อน")
 
 with tabs[1]:
-    st.subheader("Backtest — Adaptive Balanced Futures Simulation")
-    st.write("1H EMA50/200 + 15m score ≥ 5/6 + ADX ≥ 18; entry next 15m open; SL 1.5 ATR; TP ตาม R/R; isolated-margin model")
-    uploaded=st.file_uploader("อัปโหลด CSV OHLCV 15m (timestamp, open, high, low, close, volume)",type=["csv"],key="v6_csv")
-    bt_coin=st.selectbox("เหรียญของข้อมูล Backtest",list(COINS),index=list(COINS).index(coin),key="v6_bt_coin")
-    use_okx=st.checkbox("ใช้ข้อมูล OKX ที่โหลดไว้ (ถ้าไม่อัปโหลด CSV)",value=True)
-    raw=None
-    if uploaded is not None:
-        try: raw=normalize_ohlcv(pd.read_csv(uploaded))
-        except Exception as e: st.error(f"อ่าน CSV ไม่สำเร็จ: {e}")
-    elif use_okx and f"v6_m15_{bt_coin}" in st.session_state:
-        raw=st.session_state[f"v6_m15_{bt_coin}"].copy()
-    if raw is not None:
-        hourly=make_hourly_from_15m(raw)
-        if len(hourly)<220:
-            st.error(f"มีแท่ง 1H ที่ครบ 4 แท่ง 15m เพียง {len(hourly)} แท่ง; ต้องมีอย่างน้อย 220")
-        else:
-            sig=build_signals(raw,hourly)
-            # Chronological 60/20/20 partitions; no signal or position is carried across a partition.
-            n=len(sig); i1=int(n*.60); i2=int(n*.80)
-            segments={"Train 60%":sig.iloc[:i1].copy(),"Validation 20%":sig.iloc[i1:i2].copy(),"OOS 20%":sig.iloc[i2:].copy()}
-            all_metrics={}; all_trades=[]; equity_parts=[]
-            for label,part in segments.items():
-                part=part.reset_index(drop=True)
-                if not part.empty: part.loc[0,"signal"]=0
-                tr,eq,_=run_backtest(part,initial_cash,fee_pct,slippage_pct,risk_pct,rr,margin_cap_pct,leverage,mmr_pct,funding_8h_bps,bt_coin)
-                all_metrics[label]=calc_metrics(tr,eq,initial_cash)
-                if not tr.empty: tr["segment"]=label; all_trades.append(tr)
-                if not eq.empty: eq["segment"]=label; equity_parts.append(eq)
-            st.caption(f"{len(raw):,} แท่ง 15m | {len(hourly):,} แท่ง 1H สมบูรณ์ | Train / Validation / OOS = 60 / 20 / 20 | {raw.timestamp.iloc[0]} ถึง {raw.timestamp.iloc[-1]} UTC")
-            for label,m in all_metrics.items():
-                st.markdown(f"**{label} — capital reset**"); show_metrics(m)
-            if equity_parts:
-                eqall=pd.concat(equity_parts,ignore_index=True)
-                fig=go.Figure()
-                for label,g in eqall.groupby("segment"):
+    st.subheader("Backtest — Adaptive Balanced V7")
+    st.write("1H trend confirmation + 15m adaptive score; HIGH volatility requires 6/6, EXTREME volatility and RANGE/MIXED are filtered; next-bar-open execution; SL 1.5 ATR; TP by R/R.")
+    uploaded=st.file_uploader("อัปโหลด CSV OHLCV 15m (ใช้กับเหรียญเดียวที่เลือก)",type=["csv"],key="v7_csv")
+    bt_coins=st.multiselect("เลือกเหรียญที่ต้องการ Backtest",list(COINS),default=[coin],key="v7_bt_coins")
+    use_okx=st.checkbox("ใช้ข้อมูล OKX ที่โหลดไว้ หรือดึงข้อมูลสาธารณะเมื่อยังไม่มีข้อมูล",value=True,key="v7_use_okx")
+    if uploaded is not None and len(bt_coins) != 1:
+        st.warning("เมื่ออัปโหลด CSV กรุณาเลือกเหรียญเพียง 1 เหรียญ")
+    if bt_coins and (uploaded is None or len(bt_coins)==1):
+        results=[]; all_trades=[]; eq_curves=[]
+        for bt_coin in bt_coins:
+            try:
+                if uploaded is not None:
+                    raw=normalize_ohlcv(pd.read_csv(uploaded))
+                    uploaded.seek(0)
+                elif use_okx:
+                    if f"v7_m15_{bt_coin}" in st.session_state:
+                        raw=st.session_state[f"v7_m15_{bt_coin}"].copy()
+                    else:
+                        with st.spinner(f"กำลังโหลดข้อมูล OKX: {bt_coin}..."):
+                            raw, hourly_live, symbol = get_live_pair_data(bt_coin,history_days)
+                        st.session_state[f"v7_m15_{bt_coin}"]=raw
+                        st.session_state[f"v7_m1h_{bt_coin}"]=hourly_live
+                else:
+                    st.info(f"ยังไม่มีข้อมูลของ {bt_coin}; โหลดในแท็บตลาดและสัญญาณก่อน")
+                    continue
+                hourly=make_hourly_from_15m(raw)
+                if len(hourly)<220:
+                    st.warning(f"{bt_coin}: มีแท่ง 1H สมบูรณ์ {len(hourly)} แท่ง; ต้องมีอย่างน้อย 220")
+                    continue
+                sig=build_signals(raw,hourly)
+                n=len(sig); i1=int(n*.60); i2=int(n*.80)
+                segments={"Train 60%":sig.iloc[:i1].copy(),"Validation 20%":sig.iloc[i1:i2].copy(),"OOS 20%":sig.iloc[i2:].copy()}
+                coin_rows=[]
+                for label,part in segments.items():
+                    part=part.reset_index(drop=True)
+                    if not part.empty: part.loc[0,"signal"]=0
+                    tr,eq,_=run_backtest(part,initial_cash,fee_pct,slippage_pct,risk_pct,rr,margin_cap_pct,leverage,mmr_pct,funding_8h_bps,bt_coin)
+                    m=calc_metrics(tr,eq,initial_cash); m.update({"Coin":bt_coin,"Segment":label})
+                    coin_rows.append(m)
+                    if not tr.empty:
+                        tr["coin"]=bt_coin; tr["segment"]=label; all_trades.append(tr)
+                    if not eq.empty:
+                        eq["coin_segment"]=f"{bt_coin} — {label}"; eq_curves.append(eq)
+                results.extend(coin_rows)
+                st.caption(f"{bt_coin}: {len(raw):,} แท่ง 15m | {len(hourly):,} แท่ง 1H | {raw.timestamp.iloc[0]} ถึง {raw.timestamp.iloc[-1]} UTC")
+            except Exception as e:
+                st.error(f"Backtest {bt_coin} ไม่สำเร็จ: {e}")
+        if results:
+            resdf=pd.DataFrame(results)[["Coin","Segment","Return %","Win Rate %","Profit Factor","Max DD %","Trades","Expectancy USDT"]]
+            st.markdown("**ผลแยกตามเหรียญและช่วงเวลา — เงินทุนรีเซ็ตในแต่ละช่วง**")
+            st.dataframe(resdf,use_container_width=True,hide_index=True)
+            if eq_curves:
+                eqall=pd.concat(eq_curves,ignore_index=True); fig=go.Figure()
+                for label,g in eqall.groupby("coin_segment"):
                     fig.add_trace(go.Scatter(x=g.timestamp,y=g.equity,name=label))
-                fig.update_layout(height=380,title="Equity Curve — independent chronological segments")
+                fig.update_layout(height=420,title="Equity Curve — independent coin/segment simulations")
                 st.plotly_chart(fig,use_container_width=True)
             trades=pd.concat(all_trades,ignore_index=True) if all_trades else pd.DataFrame()
+            if not trades.empty:
+                st.markdown("**ประสิทธิภาพ Long / Short แยกกัน**")
+                st.dataframe(directional_metrics(trades),use_container_width=True,hide_index=True)
             st.markdown("**รายการจำลองทั้งหมด**"); st.dataframe(trades,use_container_width=True,hide_index=True)
-            st.download_button("ดาวน์โหลด Backtest CSV",trades.to_csv(index=False).encode("utf-8-sig"),file_name=f"{bt_coin.lower()}_v6_futures_backtest.csv",mime="text/csv")
-            st.warning("Liquidation เป็นสูตรประมาณการ simplified isolated-margin ไม่ใช่การจำลอง matching engine ของ OKX; Funding ใช้ค่า bps ที่ผู้ใช้กำหนด ไม่ใช่ historical funding feed")
-    else: st.info("โหลดข้อมูล OKX ในแท็บตลาดและสัญญาณ หรืออัปโหลด CSV 15m อย่างน้อย 250 แท่ง")
+            st.download_button("ดาวน์โหลด Backtest CSV",trades.to_csv(index=False).encode("utf-8-sig"),file_name="v7_futures_backtest.csv",mime="text/csv")
+            st.warning("แต่ละเหรียญ/ช่วงใช้เงินทุนตั้งต้นแยกกัน จึงไม่ใช่ผลพอร์ตหลายเหรียญแบบใช้เงินก้อนเดียว; Liquidation เป็นค่าประมาณ และ Funding เป็นสมมติฐาน ไม่ใช่ historical funding จาก OKX")
+    else:
+        st.info("เลือกอย่างน้อยหนึ่งเหรียญ หรืออัปโหลด CSV สำหรับเหรียญเดียว")
 
 with tabs[2]:
-    st.subheader("Paper Trading — Futures Simulation only")
-    st.caption("ไม่มีคำสั่งซื้อขายจริง; จำลอง Long/Short, leverage, fees, slippage และ funding สมมติ")
-    if "v6_cash" not in st.session_state:
-        st.session_state.v6_cash=float(initial_cash); st.session_state.v6_positions=[]; st.session_state.v6_log=[]
+    st.subheader("Paper Trading — Adaptive Balanced V7")
+    st.caption("จำลองเท่านั้น ไม่มีคำสั่งซื้อขายจริง; ตรวจ SL/TP เมื่อผู้ใช้กดอัปเดตข้อมูล ไม่ทำงานเบื้องหลัง")
+    if "v7_cash" not in st.session_state:
+        st.session_state.v7_cash=float(initial_cash); st.session_state.v7_positions=[]; st.session_state.v7_log=[]
     p1,p2,p3=st.columns(3)
-    p1.metric("Cash",f"{st.session_state.v6_cash:,.2f} USDT"); p2.metric("Open positions",len(st.session_state.v6_positions)); p3.metric("Closed trades",len(st.session_state.v6_log))
-    live=st.session_state.get(f"v6_sig_{coin}")
+    p1.metric("Cash",f"{st.session_state.v7_cash:,.2f} USDT"); p2.metric("Open positions",len(st.session_state.v7_positions)); p3.metric("Closed trades",len(st.session_state.v7_log))
+    live=st.session_state.get(f"v7_sig_{coin}")
     if live is not None:
-        last=live.iloc[-1]; st.write(f"{coin}: **{last.signal_label}** | {last.close:,.8f} | score {max(last.long_score,last.short_score)}/6")
+        last=live.iloc[-1]
+        st.write(f"{coin}: **{last.signal_label}** | {last.close:,.8f} | score {max(last.long_score,last.short_score)}/6 | {last.market_regime} / {last.volatility_regime}")
         if st.button("เปิดสถานะจำลองตามสัญญาณ",type="primary"):
             side=int(last.signal)
             if side==0 or pd.isna(last.atr) or last.atr<=0: st.warning("ไม่มีสัญญาณที่ผ่านเกณฑ์")
-            elif any(p["coin"]==coin for p in st.session_state.v6_positions): st.warning("มีสถานะของเหรียญนี้อยู่แล้ว")
+            elif any(p["coin"]==coin for p in st.session_state.v7_positions): st.warning("มีสถานะของเหรียญนี้อยู่แล้ว")
             else:
                 entry=float(last.close)*(1+slippage_pct/100 if side==1 else 1-slippage_pct/100)
-                dist=float(last.atr)*1.5; cash=st.session_state.v6_cash
+                dist=float(last.atr)*1.5; cash=st.session_state.v7_cash
                 risk_cash=cash*risk_pct/100; cost_unit=dist+entry*(2*fee_pct/100+2*slippage_pct/100)
                 qty_risk=risk_cash/cost_unit if cost_unit>0 else 0
                 qty_cap=cash*(margin_cap_pct/100)*leverage/entry
                 qty=min(qty_risk,qty_cap); notional=qty*entry; margin=notional/leverage; entry_fee=notional*fee_pct/100
-                total_margin=sum(p["margin"] for p in st.session_state.v6_positions)
+                total_margin=sum(p["margin"] for p in st.session_state.v7_positions)
                 liq_pct=max(0,(1/leverage)-(mmr_pct/100)); liq=entry*(1-liq_pct) if side==1 else entry*(1+liq_pct)
                 if qty<=0 or margin+entry_fee>cash or total_margin+margin>cash*(margin_cap_pct/100): st.error("วงเงิน Margin ไม่เพียงพอ")
                 else:
-                    st.session_state.v6_cash-=entry_fee
-                    st.session_state.v6_positions.append({"coin":coin,"side":"LONG" if side==1 else "SHORT","direction":side,"entry":entry,"stop":entry-side*dist,"target":entry+side*dist*rr,"qty":qty,"notional":notional,"margin":margin,"leverage":leverage,"liq_price":liq,"entry_fee":entry_fee,"opened":datetime.now(timezone.utc).isoformat()})
+                    st.session_state.v7_cash-=entry_fee
+                    st.session_state.v7_positions.append({"coin":coin,"side":"LONG" if side==1 else "SHORT","direction":side,"entry":entry,"stop":entry-side*dist,"target":entry+side*dist*rr,"qty":qty,"notional":notional,"margin":margin,"leverage":leverage,"liq_price":liq,"entry_fee":entry_fee,"opened":datetime.now(timezone.utc).isoformat(),"last_checked":str(last.timestamp)})
                     st.success("เปิดสถานะจำลองแล้ว"); st.rerun()
     else: st.info("โหลดข้อมูลและสัญญาณของเหรียญก่อน")
-    if st.session_state.v6_positions:
+
+    if st.button("อัปเดตข้อมูลและตรวจสอบ SL / TP ของสถานะทั้งหมด"):
+        if not st.session_state.v7_positions:
+            st.info("ยังไม่มีสถานะเปิด")
+        else:
+            for name in sorted({p["coin"] for p in st.session_state.v7_positions}):
+                try:
+                    d15,d1h,symbol=get_live_pair_data(name,history_days)
+                    sig=build_signals(d15,d1h)
+                    st.session_state[f"v7_m15_{name}"]=d15; st.session_state[f"v7_m1h_{name}"]=d1h; st.session_state[f"v7_sig_{name}"]=sig
+                except Exception as e:
+                    st.warning(f"อัปเดต {name} ไม่สำเร็จ: {e}")
+            remaining=[]
+            for pos in st.session_state.v7_positions:
+                sig=st.session_state.get(f"v7_sig_{pos['coin']}")
+                if sig is None or sig.empty:
+                    remaining.append(pos); continue
+                side=pos["direction"]; reason=None; raw_exit=None; exit_ts=None
+                pending=sig[sig.timestamp > pd.to_datetime(pos.get("last_checked"), utc=True)]
+                for _, bar in pending.iterrows():
+                    ts=str(bar.timestamp)
+                    if side==1 and bar.open <= pos["stop"]: raw_exit=float(bar.open); reason="Stop Gap"
+                    elif side==-1 and bar.open >= pos["stop"]: raw_exit=float(bar.open); reason="Stop Gap"
+                    elif side==1 and bar.open >= pos["target"]: raw_exit=float(bar.open); reason="Target Gap"
+                    elif side==-1 and bar.open <= pos["target"]: raw_exit=float(bar.open); reason="Target Gap"
+                    else:
+                        stop_hit=(bar.low<=pos["stop"] if side==1 else bar.high>=pos["stop"])
+                        target_hit=(bar.high>=pos["target"] if side==1 else bar.low<=pos["target"])
+                        liq_hit=(bar.low<=pos["liq_price"] if side==1 else bar.high>=pos["liq_price"])
+                        if stop_hit: raw_exit=pos["stop"]; reason="Stop Loss"
+                        elif liq_hit: raw_exit=pos["liq_price"]; reason="Estimated Liquidation"
+                        elif target_hit: raw_exit=pos["target"]; reason="Take Profit"
+                    if raw_exit is not None:
+                        exit_ts=ts; break
+                    pos["last_checked"]=ts
+                if raw_exit is None:
+                    remaining.append(pos); continue
+                fill=raw_exit*(1-slippage_pct/100 if side==1 else 1+slippage_pct/100)
+                gross=(fill-pos["entry"])*pos["qty"]*side; exit_fee=abs(fill*pos["qty"])*fee_pct/100
+                hours=max(0,(pd.Timestamp(exit_ts)-pd.Timestamp(pos["opened"])).total_seconds()/3600)
+                funding=pos["notional"]*(funding_8h_bps/10000)*int(hours//8)*side
+                net=gross-pos["entry_fee"]-exit_fee-funding
+                st.session_state.v7_cash+=gross-exit_fee-funding
+                st.session_state.v7_log.append({**pos,"exit":fill,"pnl_gross":gross,"exit_fee":exit_fee,"funding_cost":funding,"pnl_net":net,"reason":reason,"closed":exit_ts})
+            st.session_state.v7_positions=remaining
+            st.success("ตรวจสอบแท่งราคาที่ปิดสมบูรณ์แล้ว"); st.rerun()
+
+    if st.session_state.v7_positions:
         st.markdown("**สถานะเปิด**")
-        for i,p in enumerate(list(st.session_state.v6_positions)):
-            st.write(f"{p['coin']} {p['side']} | Entry {p['entry']:.8f} | SL {p['stop']:.8f} | TP {p['target']:.8f} | Qty {p['qty']:.6f} | {p['leverage']}x")
-            default_px=float(live.iloc[-1].close) if live is not None and p["coin"]==coin else float(p["entry"])
-            px=st.number_input(f"ราคาปิดจำลอง — {p['coin']}",min_value=0.00000001,value=default_px,format="%.8f",key=f"v6_px_{i}")
-            if st.button(f"ปิดสถานะ {p['coin']}",key=f"v6_close_{i}"):
+        st.dataframe(pd.DataFrame(st.session_state.v7_positions),use_container_width=True,hide_index=True)
+        for i,p in enumerate(list(st.session_state.v7_positions)):
+            sig=st.session_state.get(f"v7_sig_{p['coin']}")
+            default_px=float(sig.iloc[-1].close) if sig is not None and not sig.empty else float(p["entry"])
+            px=st.number_input(f"ราคาปิดจำลอง — {p['coin']}",min_value=0.00000001,value=default_px,format="%.8f",key=f"v7_px_{i}")
+            if st.button(f"ปิดสถานะ {p['coin']}",key=f"v7_close_{i}"):
                 gross=(px-p["entry"])*p["qty"]*p["direction"]; exit_fee=px*p["qty"]*fee_pct/100
                 slip_cost=(p["entry"]+px)*p["qty"]*slippage_pct/100
                 hours=max(0,(datetime.now(timezone.utc)-datetime.fromisoformat(p["opened"])).total_seconds()/3600)
                 funding=p["notional"]*(funding_8h_bps/10000)*int(hours//8)*p["direction"]
                 net=gross-p["entry_fee"]-exit_fee-slip_cost-funding
-                st.session_state.v6_cash+=gross-exit_fee-slip_cost-funding
-                st.session_state.v6_log.append({**p,"exit":float(px),"pnl_gross":gross,"exit_fee":exit_fee,"slippage_cost":slip_cost,"funding_cost":funding,"pnl_net":net,"closed":datetime.now(timezone.utc).isoformat()})
-                st.session_state.v6_positions.pop(i); st.success(f"ปิดสถานะจำลอง | Net PnL {net:,.4f} USDT"); st.rerun()
-    if st.session_state.v6_log:
-        logdf=pd.DataFrame(st.session_state.v6_log); st.markdown("**ประวัติ Paper Trading**"); st.dataframe(logdf,use_container_width=True,hide_index=True)
-        st.download_button("ดาวน์โหลด Paper Trading CSV",logdf.to_csv(index=False).encode("utf-8-sig"),file_name="v6_paper_trading.csv",mime="text/csv")
-    if st.button("รีเซ็ตบัญชีจำลอง V6"):
-        st.session_state.v6_cash=float(initial_cash); st.session_state.v6_positions=[]; st.session_state.v6_log=[]; st.rerun()
+                st.session_state.v7_cash+=gross-exit_fee-slip_cost-funding
+                st.session_state.v7_log.append({**p,"exit":float(px),"pnl_gross":gross,"exit_fee":exit_fee,"slippage_cost":slip_cost,"funding_cost":funding,"pnl_net":net,"reason":"Manual close","closed":datetime.now(timezone.utc).isoformat()})
+                st.session_state.v7_positions.pop(i); st.success(f"ปิดสถานะจำลอง | Net PnL {net:,.4f} USDT"); st.rerun()
+    if st.session_state.v7_log:
+        logdf=pd.DataFrame(st.session_state.v7_log); st.markdown("**ประวัติ Paper Trading**"); st.dataframe(logdf,use_container_width=True,hide_index=True)
+        st.download_button("ดาวน์โหลด Paper Trading CSV",logdf.to_csv(index=False).encode("utf-8-sig"),file_name="v7_paper_trading.csv",mime="text/csv")
+    if st.button("รีเซ็ตบัญชีจำลอง V7"):
+        st.session_state.v7_cash=float(initial_cash); st.session_state.v7_positions=[]; st.session_state.v7_log=[]; st.rerun()
 
 with tabs[3]:
-    st.subheader("คู่มือ V6")
+    st.subheader("คู่มือ V7 — Adaptive Balanced")
     st.markdown("""
 ### Adaptive Balanced Rules
-- **Direction:** ใช้ EMA50/EMA200 และ ADX บน 1H ที่ปิดสมบูรณ์เพื่อระบุทิศทาง
-- **Entry:** 15m score อย่างน้อย 5/6 จาก trend, EMA20, RSI, MACD, volume และ ADX
-- **Regime:** เทรดเฉพาะแนวโน้มที่ยืนยันแล้ว; RANGE/MIXED เป็น WAIT
-- **Execution:** สัญญาณจากแท่งปิดเข้าแท่งถัดไปที่ Open; หาก gap ผ่าน SL/TP ใช้ Open เป็นราคาอ้างอิง; หาก SL และ TP แตะในแท่งเดียวกันให้ SL เกิดก่อน
-- **Risk:** SL = 1.5 ATR; TP ตาม Risk/Reward; ขนาดสถานะคำนวณจาก risk หลังเผื่อ fee/slippage และจำกัด initial margin
-- **Futures model:** isolated-margin approximation, leverage 1–5x, maintenance margin และ funding rate เป็นสมมติฐานที่ปรับได้
-- **Validation:** แบ่งตามเวลา Train 60% / Validation 20% / OOS 20%; รีเซ็ตทุนทุกช่วง
+- **Direction:** ใช้ EMA50/EMA200 และ ADX บน 1H ที่ปิดสมบูรณ์เพื่อยืนยันแนวโน้ม
+- **Entry:** 15m score จาก 6 เงื่อนไข: trend, EMA20, RSI, MACD, volume และ ADX
+- **Adaptive volatility:** ใช้ ATR% เทียบกับ rolling quantiles 200 แท่ง โดยคำนวณ quantile จากแท่งก่อนหน้าเท่านั้น; HIGH ต้องได้ 6/6, NORMAL/LOW ต้องได้ 5/6, EXTREME งดเปิดสถานะใหม่
+- **Market regime:** เทรดเฉพาะ UPTREND/DOWNTREND; RANGE/MIXED เป็น WAIT
+- **Execution:** ใช้สัญญาณแท่งปิดเข้าแท่งถัดไปที่ Open; gap-aware exits; หาก SL และ TP แตะในแท่งเดียวกันให้ SL มาก่อน
+- **Risk:** SL = 1.5 ATR; TP ตาม Risk/Reward; คำนวณขนาดสถานะจาก risk และจำกัด margin
+- **Evaluation:** Train 60% / Validation 20% / OOS 20%; แสดงผล Long/Short แยกกัน; แต่ละเหรียญและแต่ละช่วงรีเซ็ตทุนแยกกัน
+- **Paper Trading:** อัปเดต/ตรวจ SL/TP เมื่อผู้ใช้กดปุ่มเท่านั้น ไม่มี background worker และข้อมูล session อาจหายเมื่อ session รีเซ็ต; ดาวน์โหลด CSV เพื่อเก็บประวัติ
 
-### ข้อจำกัด
-- ไม่ใช่ ML และไม่รับประกัน Win Rate หรือกำไร
-- Liquidation ใช้สูตรประมาณการ ไม่ใช่ OKX matching/risk engine
-- Funding rate ในแอปเป็นค่าที่ผู้ใช้กำหนด ไม่ใช่ historical funding series
-- หาก fallback ไป Spot OHLCV จะใช้เป็นข้อมูลราคาเท่านั้น ไม่ได้หมายความว่า Spot รองรับ Short
-- Paper Trading เป็นการจำลองใน Streamlit session ไม่ได้เฝ้าราคา/ปิดอัตโนมัติในพื้นหลัง
-- ห้ามใส่ API key; ไม่มี private API และไม่มี real order execution
+### ข้อจำกัดสำคัญ
+- เป็น rule-based simulator ไม่ใช่ Machine Learning และไม่รับประกันกำไรหรือ win rate
+- Liquidation เป็นสูตรประมาณการ ไม่ใช่ OKX risk engine
+- Funding เป็นค่าที่ผู้ใช้กำหนด ไม่ใช่ historical funding feed
+- หากใช้ Spot OHLCV เป็น fallback จะเป็นเพียง proxy ราคา ไม่ได้หมายความว่า Spot รองรับ Short
+- Backtest หลายเหรียญทำเป็นการทดสอบแยกทุน ไม่ใช่พอร์ตหลายเหรียญที่ใช้เงินทุนร่วมกัน
+- ไม่มี API key, private endpoint, wallet access หรือ real order execution
 """)
 
-st.divider(); st.caption(f"AI Crypto Quant Analyst {APP_VERSION} | Educational Futures Simulation | OKX public data")
+st.divider(); st.caption(f"AI Crypto Quant Analyst {APP_VERSION} | Educational simulation only | OKX public data")
