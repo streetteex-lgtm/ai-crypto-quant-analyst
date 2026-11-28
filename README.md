@@ -1,43 +1,36 @@
-# AI Crypto Quant Analyst — Educational Prototype
+# AI Crypto Quant Analyst V2
 
-ต้นแบบ Dashboard สำหรับวิเคราะห์กราฟ Crypto และจำลองกลยุทธ์ Day Trading เท่านั้น
-ไม่มีการเชื่อมต่อ Exchange และไม่มีการส่งคำสั่งซื้อขายเงินจริง
+Dashboard สำหรับวิเคราะห์ตลาดและจำลองกลยุทธ์ Crypto แบบ Day Trading
 
-## สิ่งที่มี
-- ใช้ข้อมูลแท่งเทียน 15 นาที (OHLCV) จาก CSV
-- คำนวณ EMA 20/50/200, RSI 14, MACD, ATR 14 และ Volume SMA20
-- สร้างบริบทแนวโน้ม 1H โดยใช้เฉพาะแท่ง 1H ที่ปิดแล้ว
-- กลยุทธ์ตัวอย่างแบบ Long/Flat เพื่อการเรียนรู้
-- จำลองค่าธรรมเนียมและ slippage
-- แสดง Equity Curve, Maximum Drawdown, Profit Factor และตารางผล
+## ความสามารถ
+- เหรียญที่ตั้งค่าไว้: BTC, ETH, PI, HYPE (คู่ USDT บน OKX; หากไม่มีตลาดสำหรับเหรียญใด แอปจะแจ้งข้อผิดพลาด)
+- ดึง OHLCV สาธารณะ 15m และ 1H จาก OKX ผ่าน CCXT
+- Technical indicators: EMA 20/50/200, RSI 14, MACD, ATR 14, Volume SMA20
+- Strategy B: ใช้แนวโน้ม 1H เป็นตัวกรอง และคะแนนสัญญาณ 15m อย่างน้อย 4/5
+- Backtest พร้อมค่าธรรมเนียม, slippage, ATR stop, risk sizing และ equity curve
+- Paper Trading แบบ session-only ไม่มีการส่งคำสั่งเงินจริง
+
+## ติดตั้งในเครื่อง
+```bash
+python -m pip install -r requirements.txt
+streamlit run app.py
+```
+
+## Deploy บน Streamlit Community Cloud
+- Repository: เลือก repository ของคุณ
+- Branch: `main`
+- Main file path: `app.py`
 
 ## รูปแบบ CSV
-ต้องมีหัวคอลัมน์:
-`timestamp,open,high,low,close,volume`
+ต้องมีคอลัมน์:
+`timestamp, open, high, low, close, volume`
 
-timestamp ควรเป็น ISO-8601 เช่น `2026-01-01T00:00:00Z`
-ใช้ข้อมูล 15m ที่เรียงตามเวลาและควรมีอย่างน้อย 300 แท่ง (แนะนำข้อมูลหลายเดือน)
+`timestamp` ควรเป็นเวลา ISO 8601 หรือค่าที่ pandas อ่านได้ และข้อมูลควรเรียงตามเวลา
 
-## วิธีเปิดใช้งาน
-1. ติดตั้ง Python 3.10 หรือใหม่กว่า
-2. เปิด Terminal ในโฟลเดอร์นี้
-3. ติดตั้งแพ็กเกจ: `pip install -r requirements.txt`
-4. เปิด Dashboard: `streamlit run app.py`
-5. เปิดหน้าเว็บในเบราว์เซอร์ แล้วอัปโหลดไฟล์ CSV
-
-## กฎกลยุทธ์ตัวอย่าง
-เงื่อนไขสถานะ Long เมื่อ:
-- แนวโน้ม 1H เป็นขาขึ้น (EMA50 > EMA200)
-- ราคาปิด 15m > EMA20
-- RSI14 > 50
-- MACD > MACD Signal
-- Volume > Volume SMA20
-
-ออกจากสถานะเมื่อเงื่อนไขไม่ครบอีกต่อไป (ระบบเป็น Long/Flat)
-
-## ข้อควรระวัง
-- นี่เป็น baseline ที่ใช้กฎ ไม่ใช่ AI/ML model ที่ฝึกแล้ว
-- ตัวเลขจากการทดสอบเป็นการจำลอง ไม่ใช่ผลรับประกัน
-- ตรวจสอบ timestamp, timezone, ช่องว่างของข้อมูล และความผิดปกติของ OHLCV ก่อนใช้
-- ต้องทำ out-of-sample และ walk-forward testing ก่อนสรุปว่ากฎมีความทนทาน
-- ไม่ควรใช้ข้อมูลชุดเดียวกันทั้งปรับกฎและรายงานผลทดสอบ
+## ข้อจำกัดที่ควรทราบ
+- Signal engine เป็น rule-based scoring ไม่ใช่โมเดล Machine Learning ที่ผ่านการฝึก
+- ข้อมูลตลาดมาจาก public endpoint และอาจล่าช้าหรือมีข้อจำกัดด้าน rate limit
+- Paper Trading เก็บข้อมูลใน Streamlit session เท่านั้น อาจหายเมื่อ session รีสตาร์ต/แอปพัก จึงควรดาวน์โหลด CSV เก็บไว้
+- Backtest จาก CSV จะสร้างแท่ง 1H ด้วยการ resample จากข้อมูล 15m เพื่อให้ทดสอบได้ในไฟล์เดียว
+- ผล Backtest ไม่รับประกันผลในอนาคต ควรตรวจสอบ out-of-sample, walk-forward, slippage และ liquidity ก่อนนำแนวคิดไปใช้จริง
+- ไม่มี private API key และไม่มีฟังก์ชันส่งคำสั่งซื้อขายจริง
