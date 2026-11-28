@@ -1,14 +1,17 @@
-# AI Crypto Quant Analyst V2
+# AI Crypto Quant Analyst V3
 
-Dashboard สำหรับวิเคราะห์ตลาดและจำลองกลยุทธ์ Crypto แบบ Day Trading
+Dashboard สำหรับศึกษา วิเคราะห์ และจำลองกลยุทธ์ Crypto แบบ Day Trading
 
 ## ความสามารถ
-- เหรียญที่ตั้งค่าไว้: BTC, ETH, PI, HYPE (คู่ USDT บน OKX; หากไม่มีตลาดสำหรับเหรียญใด แอปจะแจ้งข้อผิดพลาด)
-- ดึง OHLCV สาธารณะ 15m และ 1H จาก OKX ผ่าน CCXT
-- Technical indicators: EMA 20/50/200, RSI 14, MACD, ATR 14, Volume SMA20
-- Strategy B: ใช้แนวโน้ม 1H เป็นตัวกรอง และคะแนนสัญญาณ 15m อย่างน้อย 4/5
-- Backtest พร้อมค่าธรรมเนียม, slippage, ATR stop, risk sizing และ equity curve
-- Paper Trading แบบ session-only ไม่มีการส่งคำสั่งเงินจริง
+- BTC, ETH, PI, HYPE (ตรวจสอบคู่ USDT บน OKX ก่อนใช้งาน)
+- OHLCV สาธารณะจาก OKX ผ่าน CCXT: 15m และ 1H
+- EMA20/50/200, RSI14, MACD, ATR14, ADX14, Volume SMA20
+- Market Regime: UPTREND / DOWNTREND / RANGE / MIXED
+- Balanced Strategy B แบบ Rule-based: คะแนน 5/6 และยืนยันทิศทาง 1H
+- Backtest รวมค่าธรรมเนียม, slippage, risk sizing, exposure cap, SL/TP, equity curve
+- แสดงผลรวมและ Out-of-sample 30% ท้ายของชุดข้อมูล
+- Paper Trading จำลอง LONG/SHORT, ปิดสถานะ, บันทึกและดาวน์โหลด CSV
+- ไม่มี private API และไม่มีการส่งคำสั่งซื้อขายจริง
 
 ## ติดตั้งในเครื่อง
 ```bash
@@ -20,17 +23,23 @@ streamlit run app.py
 - Repository: เลือก repository ของคุณ
 - Branch: `main`
 - Main file path: `app.py`
+- Runtime: Python 3.11 หรือ 3.12 แนะนำ
 
 ## รูปแบบ CSV
-ต้องมีคอลัมน์:
-`timestamp, open, high, low, close, volume`
+ต้องมีคอลัมน์ `timestamp, open, high, low, close, volume`
+ใช้เวลา ISO 8601 หรือรูปแบบที่ pandas อ่านได้ และเรียงตามเวลา (ระบบจะ sort ให้อัตโนมัติ)
 
-`timestamp` ควรเป็นเวลา ISO 8601 หรือค่าที่ pandas อ่านได้ และข้อมูลควรเรียงตามเวลา
+## สมมติฐาน Backtest
+- สัญญาณจากแท่งที่ปิดแล้ว เข้า ณ ราคาเปิดแท่ง 15m ถัดไป
+- ใช้เฉพาะแท่ง 1H ที่ปิดแล้วในการยืนยันทิศทาง
+- SL = 1.5 ATR; TP = Risk/Reward ที่ผู้ใช้ตั้ง
+- หากแท่งเดียวแตะทั้ง SL และ TP ให้ถือว่า SL เกิดก่อน (สมมติฐานแบบ conservative)
+- หัก fee และ slippage ทั้งขาเข้าและขาออก
+- จำกัด notional exposure ตามค่าที่ตั้ง
+- OOS คือ 30% สุดท้ายตามเวลา ไม่ได้ใช้ปรับค่ากลยุทธ์
 
-## ข้อจำกัดที่ควรทราบ
-- Signal engine เป็น rule-based scoring ไม่ใช่โมเดล Machine Learning ที่ผ่านการฝึก
-- ข้อมูลตลาดมาจาก public endpoint และอาจล่าช้าหรือมีข้อจำกัดด้าน rate limit
-- Paper Trading เก็บข้อมูลใน Streamlit session เท่านั้น อาจหายเมื่อ session รีสตาร์ต/แอปพัก จึงควรดาวน์โหลด CSV เก็บไว้
-- Backtest จาก CSV จะสร้างแท่ง 1H ด้วยการ resample จากข้อมูล 15m เพื่อให้ทดสอบได้ในไฟล์เดียว
-- ผล Backtest ไม่รับประกันผลในอนาคต ควรตรวจสอบ out-of-sample, walk-forward, slippage และ liquidity ก่อนนำแนวคิดไปใช้จริง
-- ไม่มี private API key และไม่มีฟังก์ชันส่งคำสั่งซื้อขายจริง
+## ข้อจำกัด
+- Rule-based scoring ไม่ใช่ Machine Learning และไม่มีการรับประกัน Win Rate/กำไร
+- Public OHLCV อาจมี rate limit; เหรียญบางตัวอาจไม่มีคู่ USDT บน OKX
+- Paper Trading ใช้ Streamlit session; ข้อมูลอาจหายเมื่อ session รีสตาร์ต ควรดาวน์โหลด CSV เก็บไว้
+- ใช้เพื่อการศึกษาและจำลองเท่านั้น ไม่ใช่คำแนะนำการลงทุน
