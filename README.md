@@ -1,49 +1,34 @@
-# AI Crypto Quant Analyst V7 — Adaptive Balanced
+# AI Crypto Quant Analyst V7 — Trend Following
 
-Educational **simulation only**. V7 uses public OKX market data and does not connect to private accounts, wallets, or real order endpoints.
+Educational **futures-style simulation only**. Uses public OKX OHLCV; never sends orders or touches an account.
 
-## V7 features
-- BTC, ETH, PI and HYPE scanner using OKX public OHLCV; prefers USDT swap symbols and labels Spot fallback as price-data-only.
-- 15m execution signals with completed 1H EMA50/EMA200 trend confirmation.
-- Adaptive volatility filter using ATR% rolling quantiles computed from prior candles only:
-  - LOW / NORMAL: minimum score 5/6.
-  - HIGH: minimum score 6/6.
-  - EXTREME: no new entries.
-- Only UPTREND and DOWNTREND regimes are eligible; RANGE / MIXED are filtered.
-- Backtest supports one or multiple selected coins, each evaluated independently with Train 60% / Validation 20% / OOS 20% chronological splits and separate capital resets.
-- Long and Short statistics are reported separately.
-- Futures-style simulation includes fees, slippage, configurable leverage, margin cap, ATR stop, R/R target, assumed funding and a simplified isolated-margin liquidation estimate.
-- Paper Trading supports multiple simulated positions, manual close, and user-triggered OHLC-based SL/TP checks across every completed candle since the last check.
-- CSV export for Backtest and Paper Trading logs.
+## What changed vs V6 (short version)
+V6 traded 15m with a 1.5×ATR(15m) stop and a fixed 2R target. At 0.16% round-trip cost the stop was so tight that
+costs ate a large share of every trade's risk, and the win rate (≈27% in your Train/Validation runs) was already below
+the 33% break-even of a 2R target *before* costs. V7 moves to 4H/1D trend following, which is what the published
+crypto evidence supports (see `CHANGELOG_V7.md`).
 
-## Run locally
+- **Entry:** close breaks the prior N-bar Donchian high (long) / low (short), only in the direction of the EMA regime.
+- **Exit:** no fixed take-profit. ATR chandelier trailing stop + Donchian exit channel, ratcheting only in your favour.
+- **Size:** fixed % of equity risked to the stop (volatility-scaled), costs included, margin cap, liquidation guard.
+- **Validation:** cost stress test, parameter-plateau scan, rolling walk-forward (pick params on the past, trade the next 90 days).
 
+## Run
 ```bash
 python -m pip install -r requirements.txt
-streamlit run app.py
+streamlit run app.py                       # UI
+python backtest_cli.py --csv your_1h.csv --tf 4h   # same research report in the terminal
+python -m pytest -q test_engine.py         # engine tests (no look-ahead, accounting, gap fills, ...)
 ```
 
-## Deploy on Streamlit Community Cloud
-1. Upload all files in this folder to a GitHub repository.
-2. Create a Streamlit app from that repository.
-3. Select `app.py` as the main file.
+## Data
+- App: pick a coin → "โหลด" downloads up to 3 years of 1H candles from OKX and builds complete 4H/1D bars.
+- CSV: `timestamp, open, high, low, close, volume`, any timeframe ≤ the strategy timeframe, timestamp = bar **open** time (UTC).
+- `sample_synthetic_1h.csv` is **randomly generated** for smoke tests only. Results on it mean nothing about real markets.
+- Use **2–3 years minimum** so the test covers bull, bear and sideways phases. 90 days is one regime and proves nothing.
 
-## CSV format
-Backtest accepts 15-minute OHLCV CSV with columns:
-
-`timestamp, open, high, low, close, volume`
-
-Timestamps should be candle opening times and UTC or timezone-aware. The app builds 1H bars only from exactly four contiguous, aligned 15m candles.
-
-## Important limitations
-- Rule-based educational simulator; it is not a trained ML model and does not guarantee positive returns, a particular win rate, or profit factor.
-- Multi-coin Backtests are independent simulations with separate starting capital, not a shared-capital portfolio test.
-- Paper Trading only checks prices when the user clicks the update button; it is not an always-on service and does not run in the background.
-- Streamlit session state may reset when a cloud session restarts. Export the CSV log to preserve records.
-- Liquidation is a simplified estimate, not OKX's instrument-specific risk engine.
-- Funding is a user-entered assumption, not historical OKX funding data.
-- If Spot OHLCV is used as fallback, it is only a price proxy and does not make Spot markets shortable.
-- No API keys, private endpoints, wallet access, or real orders are used.
-
-## Validation note
-The V7 Python file was syntax-compiled and its signal/backtest functions were exercised on a synthetic OHLCV dataset. This is a software smoke test only, not evidence of live-market profitability. Run fresh historical OKX Backtests for each coin and inspect OOS and directional results before drawing conclusions.
+## Honest expectations
+- Trend following typically wins 30–45% of trades and earns through a few large winners; long flat/negative stretches are normal.
+- Nothing here guarantees profit. Judge the system by: positive result at 2× costs, a broad plateau (not one lucky parameter set),
+  and positive stitched walk-forward results across several coins and years — before any real-money use.
+- Funding, liquidation and fills are simplified models. No API keys, no real orders.
