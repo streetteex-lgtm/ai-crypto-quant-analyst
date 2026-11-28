@@ -5,7 +5,7 @@ import plotly.graph_objects as go
 import ccxt
 from datetime import datetime, timezone, timedelta
 
-st.set_page_config(page_title="AI Crypto Quant Analyst V4", page_icon="📈", layout="wide")
+st.set_page_config(page_title="AI Crypto Quant Analyst V5", page_icon="📈", layout="wide")
 
 COINS = {
     "BTC": ["BTC/USDT"],
@@ -14,9 +14,9 @@ COINS = {
     "HYPE": ["HYPE/USDT", "HYPE/USDT:USDT"],
 }
 REQUIRED = ["timestamp", "open", "high", "low", "close", "volume"]
-APP_VERSION = "V4.0"
+APP_VERSION = "V5.0"
 
-st.title("AI Crypto Quant Analyst V4")
+st.title("AI Crypto Quant Analyst V5")
 st.caption("Balanced Strategy B | OKX public market data | 15m execution + completed 1H confirmation | Backtest & Paper Trading")
 
 st.info(
@@ -159,22 +159,40 @@ def build_signals(df15, df1h):
     return a
 
 def make_hourly_from_15m(df):
-    return (df.set_index("timestamp").resample("1h", label="left", closed="left").agg(
+    """Build only fully completed 1H candles from 15m OHLCV."""
+    d = df.copy().sort_values("timestamp").drop_duplicates("timestamp")
+    hourly = (d.set_index("timestamp").resample("1h", label="left", closed="left").agg(
         {"open":"first","high":"max","low":"min","close":"last","volume":"sum"})
         .dropna().reset_index())
+    if d.empty or hourly.empty:
+        return hourly
+    # 15m timestamps are candle-open times; the final available 15m candle closes 15m later.
+    last_15m_close = pd.Timestamp(d.timestamp.iloc[-1]) + pd.Timedelta(minutes=15)
+    hourly = hourly[hourly.timestamp + pd.Timedelta(hours=1) <= last_15m_close]
+    return hourly.reset_index(drop=True)
 
-def run_backtest(sig, starting_cash, fee_pct, slip_pct, risk_pct, rr, max_exposure_pct, coin_name):
+def run_backtest(sig, starting_cash, fee_pct, slip_pct, risk_pct, rr,
+                 max_exposure_pct, coin_name, cooldown_bars=4):
+    """
+    Causal single-position backtest:
+    next-open entries, no same-bar re-entry after intrabar exit,
+    fresh-signal-only entries, cooldown after exits, conservative SL/TP tie-break.
+    """
     cash = float(starting_cash)
     fee, slip = fee_pct/100, slip_pct/100
     trades, equity_rows, pos = [], [], None
     peak = cash
+    next_entry_bar = 1
+
     for i in range(1, len(sig)):
         row, prev = sig.iloc[i], sig.iloc[i-1]
         ts = row.timestamp
+        had_position_at_bar_open = pos is not None
+        exited_this_bar = False
+
         if pos is not None:
             stop_hit = row.low <= pos["stop"] if pos["side"] == 1 else row.high >= pos["stop"]
             target_hit = row.high >= pos["target"] if pos["side"] == 1 else row.low <= pos["target"]
-            # Conservative tie-break: if SL and TP occur in the same candle, assume SL first.
             exit_raw, reason = (pos["stop"], "Stop Loss") if stop_hit else (
                 (pos["target"], "Take Profit") if target_hit else (None, None))
             if exit_raw is not None:
@@ -189,27 +207,37 @@ def run_backtest(sig, starting_cash, fee_pct, slip_pct, risk_pct, rr, max_exposu
                                "pnl_net":net, "reason":reason,
                                "entry_fee":pos["entry_fee"], "exit_fee":exit_fee})
                 pos = None
-        # Previous closed candle signal enters at this candle's open.
-        if pos is None and int(prev.signal) != 0 and pd.notna(prev.atr) and prev.atr > 0:
-            side = int(prev.signal)
-            raw_entry = float(row.open)
-            entry = raw_entry * (1+slip if side == 1 else 1-slip)
-            stop_dist = float(prev.atr) * 1.5
-            risk_cash = max(cash, 0) * risk_pct/100
-            qty_risk = risk_cash / stop_dist if stop_dist > 0 else 0
-            qty_cap = max(cash, 0) * (max_exposure_pct/100) / entry if entry > 0 else 0
-            qty = min(qty_risk, qty_cap)
-            if qty > 0 and np.isfinite(qty):
-                entry_fee = abs(entry*qty)*fee
-                cash -= entry_fee
-                pos = {"side":side, "entry":entry, "stop":entry-side*stop_dist,
-                       "target":entry+side*stop_dist*rr, "qty":qty, "time":ts,
-                       "entry_fee":entry_fee}
+                exited_this_bar = True
+                next_entry_bar = i + max(1, int(cooldown_bars))
+
+        can_consider_entry = (not had_position_at_bar_open and not exited_this_bar
+                              and pos is None and i >= next_entry_bar)
+        if can_consider_entry:
+            signal_now = int(prev.signal) if pd.notna(prev.signal) else 0
+            signal_before = int(sig.iloc[i-2].signal) if i >= 2 and pd.notna(sig.iloc[i-2].signal) else 0
+            fresh_signal = signal_now != 0 and signal_now != signal_before
+            if fresh_signal and pd.notna(prev.atr) and prev.atr > 0:
+                side = signal_now
+                raw_entry = float(row.open)
+                entry = raw_entry * (1+slip if side == 1 else 1-slip)
+                stop_dist = float(prev.atr) * 1.5
+                risk_cash = max(cash, 0) * risk_pct/100
+                qty_risk = risk_cash / stop_dist if stop_dist > 0 else 0
+                qty_cap = max(cash, 0) * (max_exposure_pct/100) / entry if entry > 0 else 0
+                qty = min(qty_risk, qty_cap)
+                if qty > 0 and np.isfinite(qty):
+                    entry_fee = abs(entry*qty)*fee
+                    cash -= entry_fee
+                    pos = {"side":side, "entry":entry, "stop":entry-side*stop_dist,
+                           "target":entry+side*stop_dist*rr, "qty":qty, "time":ts,
+                           "entry_fee":entry_fee}
+
         unrealized = ((float(row.close)-pos["entry"])*pos["qty"]*pos["side"]) if pos else 0.0
         marked = cash + unrealized
         peak = max(peak, marked)
         equity_rows.append({"timestamp":ts, "equity":marked,
                             "drawdown_pct":(marked/peak-1)*100 if peak else 0})
+
     if pos is not None and len(sig):
         last = sig.iloc[-1]
         px = float(last.close) * (1-slip if pos["side"] == 1 else 1+slip)
@@ -265,9 +293,9 @@ with tabs[0]:
             try:
                 d15, d1h, symbol = get_live_pair_data(name, history_days)
                 sig = build_signals(d15, d1h)
-                st.session_state[f"v4_m15_{name}"] = d15
-                st.session_state[f"v4_m1h_{name}"] = d1h
-                st.session_state[f"v4_sig_{name}"] = sig
+                st.session_state[f"v5_m15_{name}"] = d15
+                st.session_state[f"v5_m1h_{name}"] = d1h
+                st.session_state[f"v5_sig_{name}"] = sig
                 last = sig.iloc[-1]
                 rows.append({"Coin":name, "OKX pair":symbol, "Signal":last.signal_label,
                              "Regime":last.regime, "Score":int(max(last.long_score,last.short_score)),
@@ -277,11 +305,11 @@ with tabs[0]:
                 rows.append({"Coin":name, "OKX pair":"—", "Signal":"NO DATA", "Regime":"—",
                              "Score":"—", "RSI":"—", "ADX":"—", "Close":"—", "Closed candle UTC":str(exc)})
             progress.progress(n/len(targets))
-        st.session_state["v4_scan_rows"] = rows
-    if "v4_scan_rows" in st.session_state:
-        st.dataframe(pd.DataFrame(st.session_state.v4_scan_rows), use_container_width=True, hide_index=True)
-    if f"v4_sig_{coin}" in st.session_state:
-        sig = st.session_state[f"v4_sig_{coin}"]
+        st.session_state["v5_scan_rows"] = rows
+    if "v5_scan_rows" in st.session_state:
+        st.dataframe(pd.DataFrame(st.session_state.v5_scan_rows), use_container_width=True, hide_index=True)
+    if f"v5_sig_{coin}" in st.session_state:
+        sig = st.session_state[f"v5_sig_{coin}"]
         last = sig.iloc[-1]
         c1,c2,c3,c4 = st.columns(4)
         c1.metric("Signal", last.signal_label)
@@ -303,11 +331,11 @@ with tabs[0]:
         st.info("กดโหลดข้อมูลหรือสแกนตลาดก่อน")
 
 with tabs[1]:
-    st.subheader("Backtest — Balanced Strategy B")
-    st.write("1H EMA50/200 ยืนยันทิศทาง + 15m คะแนนอย่างน้อย 5/6 + ADX ≥ 18; SL 1.5 ATR; TP ตาม Risk/Reward")
+    st.subheader("Backtest — Balanced Strategy B | V5 Execution Fixes")
+    st.write("1H EMA50/200 ยืนยันทิศทาง + 15m คะแนนอย่างน้อย 5/6 + ADX ≥ 18; SL 1.5 ATR; TP ตาม Risk/Reward; เข้าเฉพาะสัญญาณใหม่และพัก 4 แท่งหลังปิดสถานะ")
     uploaded = st.file_uploader("อัปโหลด CSV OHLCV 15m (timestamp, open, high, low, close, volume)",
-                                type=["csv"], key="v4_csv")
-    bt_coin = st.selectbox("เหรียญของข้อมูล Backtest", list(COINS), index=list(COINS).index(coin), key="v4_bt_coin")
+                                type=["csv"], key="v5_csv")
+    bt_coin = st.selectbox("เหรียญของข้อมูล Backtest", list(COINS), index=list(COINS).index(coin), key="v5_bt_coin")
     use_okx = st.checkbox("ใช้ข้อมูล OKX ที่โหลดไว้ (ถ้าไม่อัปโหลด CSV)", value=True)
     raw = None
     if uploaded is not None:
@@ -315,14 +343,17 @@ with tabs[1]:
             raw = normalize_ohlcv(pd.read_csv(uploaded))
         except Exception as exc:
             st.error(f"อ่าน CSV ไม่สำเร็จ: {exc}")
-    elif use_okx and f"v4_m15_{bt_coin}" in st.session_state:
-        raw = st.session_state[f"v4_m15_{bt_coin}"].copy()
+    elif use_okx and f"v5_m15_{bt_coin}" in st.session_state:
+        raw = st.session_state[f"v5_m15_{bt_coin}"].copy()
     if raw is not None:
         hourly = make_hourly_from_15m(raw)
         sig_bt = build_signals(raw, hourly)
         split = int(len(sig_bt)*0.70)
         train_sig = sig_bt.iloc[:split].reset_index(drop=True)
         oos_sig = sig_bt.iloc[split:].reset_index(drop=True)
+        # Do not carry a signal formed in the training segment into a fresh OOS account.
+        if not oos_sig.empty:
+            oos_sig.loc[0, "signal"] = 0
         train_tr, train_eq, _ = run_backtest(train_sig, initial_cash, fee_pct, slippage_pct,
                                              risk_pct, rr, max_exposure, bt_coin)
         oos_tr, oos_eq, _ = run_backtest(oos_sig, initial_cash, fee_pct, slippage_pct,
@@ -346,7 +377,7 @@ with tabs[1]:
         st.markdown("**รายการ Backtest ทั้งช่วง**")
         st.dataframe(all_tr, use_container_width=True, hide_index=True)
         st.download_button("ดาวน์โหลด Backtest CSV", all_tr.to_csv(index=False).encode("utf-8-sig"),
-                           file_name=f"{bt_coin.lower()}_v4_backtest.csv", mime="text/csv")
+                           file_name=f"{bt_coin.lower()}_v5_backtest.csv", mime="text/csv")
         st.caption("สมมติฐาน: สัญญาณแท่งปิดเข้าแท่งถัดไป; SL/TP ชนแท่งเดียวกันนับ SL ก่อน; หัก fee/slippage สองขา")
     else:
         st.info("โหลดข้อมูล OKX ในแท็บตลาดและสัญญาณ หรืออัปโหลด CSV 15m อย่างน้อย 250 แท่ง")
@@ -354,15 +385,15 @@ with tabs[1]:
 with tabs[2]:
     st.subheader("Paper Trading — จำลองเท่านั้น")
     st.caption("ไม่มีการส่งคำสั่งไป OKX | สถานะเก็บใน Streamlit session; ดาวน์โหลดบันทึกไว้เพื่อเก็บถาวร")
-    if "v4_cash" not in st.session_state:
-        st.session_state.v4_cash = float(initial_cash)
-        st.session_state.v4_positions = []
-        st.session_state.v4_log = []
+    if "v5_cash" not in st.session_state:
+        st.session_state.v5_cash = float(initial_cash)
+        st.session_state.v5_positions = []
+        st.session_state.v5_log = []
     p1,p2,p3 = st.columns(3)
-    p1.metric("เงินสดจำลอง", f"{st.session_state.v4_cash:,.2f} USDT")
-    p2.metric("สถานะเปิด", str(len(st.session_state.v4_positions)))
-    p3.metric("รายการปิดแล้ว", str(len(st.session_state.v4_log)))
-    available = st.session_state.get(f"v4_sig_{coin}")
+    p1.metric("เงินสดจำลอง", f"{st.session_state.v5_cash:,.2f} USDT")
+    p2.metric("สถานะเปิด", str(len(st.session_state.v5_positions)))
+    p3.metric("รายการปิดแล้ว", str(len(st.session_state.v5_log)))
+    available = st.session_state.get(f"v5_sig_{coin}")
     if available is not None:
         latest = available.iloc[-1]
         st.write(f"{coin}: **{latest.signal_label}** | Close {latest.close:,.8f} | ATR {latest.atr:,.8f}")
@@ -370,26 +401,26 @@ with tabs[2]:
             side = int(latest.signal)
             if side == 0 or pd.isna(latest.atr) or latest.atr <= 0:
                 st.warning("สัญญาณล่าสุดเป็น WAIT จึงไม่เปิดสถานะ")
-            elif any(p["coin"] == coin for p in st.session_state.v4_positions):
+            elif any(p["coin"] == coin for p in st.session_state.v5_positions):
                 st.warning("มีสถานะของเหรียญนี้เปิดอยู่แล้ว")
             else:
                 entry = float(latest.close)
                 dist = float(latest.atr)*1.5
-                risk_cash = st.session_state.v4_cash*risk_pct/100
+                risk_cash = st.session_state.v5_cash*risk_pct/100
                 qty_risk = risk_cash/dist
-                qty_cap = st.session_state.v4_cash*(max_exposure/100)/entry
+                qty_cap = st.session_state.v5_cash*(max_exposure/100)/entry
                 qty = min(qty_risk, qty_cap)
-                notional_open = sum(x["entry"]*x["qty"] for x in st.session_state.v4_positions)
+                notional_open = sum(x["entry"]*x["qty"] for x in st.session_state.v5_positions)
                 entry_fee = entry*qty*fee_pct/100
                 if qty <= 0 or not np.isfinite(qty):
                     st.error("ไม่สามารถคำนวณขนาดสถานะได้")
-                elif notional_open + entry*qty > st.session_state.v4_cash*(max_exposure/100):
+                elif notional_open + entry*qty > st.session_state.v5_cash*(max_exposure/100):
                     st.error("มูลค่าสถานะรวมเกิน Exposure Limit")
-                elif entry_fee >= st.session_state.v4_cash:
+                elif entry_fee >= st.session_state.v5_cash:
                     st.error("เงินสดจำลองไม่พอสำหรับค่าธรรมเนียม")
                 else:
-                    st.session_state.v4_cash -= entry_fee
-                    st.session_state.v4_positions.append({
+                    st.session_state.v5_cash -= entry_fee
+                    st.session_state.v5_positions.append({
                         "coin":coin, "side":"LONG" if side==1 else "SHORT", "direction":side,
                         "entry":entry, "stop":entry-side*dist, "target":entry+side*dist*rr,
                         "qty":qty, "opened":datetime.now(timezone.utc).isoformat(),
@@ -399,49 +430,49 @@ with tabs[2]:
                     st.rerun()
     else:
         st.info("โหลดข้อมูลและสัญญาณของเหรียญในแท็บแรกก่อน")
-    if st.session_state.v4_positions:
+    if st.session_state.v5_positions:
         st.markdown("**สถานะเปิด**")
-        for i, p in enumerate(st.session_state.v4_positions):
+        for i, p in enumerate(st.session_state.v5_positions):
             st.write(f"{p['coin']} {p['side']} | Entry {p['entry']:.8f} | SL {p['stop']:.8f} | "
                      f"TP {p['target']:.8f} | Qty {p['qty']:.8f}")
             close_price = st.number_input(f"ราคาปิดจำลอง — {p['coin']}", min_value=0.00000001,
                                           value=float(available.iloc[-1].close) if available is not None and p["coin"]==coin else float(p["entry"]),
-                                          format="%.8f", key=f"v4_px_{i}")
-            if st.button(f"ปิดสถานะ {p['coin']}", key=f"v4_close_{i}"):
+                                          format="%.8f", key=f"v5_px_{i}")
+            if st.button(f"ปิดสถานะ {p['coin']}", key=f"v5_close_{i}"):
                 gross = (close_price-p["entry"])*p["qty"]*p["direction"]
                 exit_fee = close_price*p["qty"]*fee_pct/100
                 slip_cost = (p["entry"]+close_price)*p["qty"]*slippage_pct/100
                 net = gross-p["entry_fee"]-exit_fee-slip_cost
-                st.session_state.v4_cash += gross-exit_fee-slip_cost
-                st.session_state.v4_log.append({**p, "exit":float(close_price), "pnl_gross":gross,
+                st.session_state.v5_cash += gross-exit_fee-slip_cost
+                st.session_state.v5_log.append({**p, "exit":float(close_price), "pnl_gross":gross,
                     "exit_fee":exit_fee, "slippage_cost":slip_cost, "pnl_net":net,
                     "closed":datetime.now(timezone.utc).isoformat()})
-                st.session_state.v4_positions.pop(i)
+                st.session_state.v5_positions.pop(i)
                 st.success(f"ปิดสถานะจำลองแล้ว | PnL สุทธิ {net:,.4f} USDT")
                 st.rerun()
-    if st.session_state.v4_log:
-        logdf = pd.DataFrame(st.session_state.v4_log)
+    if st.session_state.v5_log:
+        logdf = pd.DataFrame(st.session_state.v5_log)
         st.markdown("**ประวัติ Paper Trading**")
         st.dataframe(logdf, use_container_width=True, hide_index=True)
         st.download_button("ดาวน์โหลดประวัติ Paper Trading",
                            logdf.to_csv(index=False).encode("utf-8-sig"),
-                           file_name="v4_paper_trading.csv", mime="text/csv")
+                           file_name="v5_paper_trading.csv", mime="text/csv")
     if st.button("รีเซ็ตบัญชี Paper Trading"):
-        st.session_state.v4_cash = float(initial_cash)
-        st.session_state.v4_positions = []
-        st.session_state.v4_log = []
+        st.session_state.v5_cash = float(initial_cash)
+        st.session_state.v5_positions = []
+        st.session_state.v5_log = []
         st.rerun()
 
 with tabs[3]:
-    st.subheader("คู่มือ V4")
+    st.subheader("คู่มือ V5")
     st.markdown("""
-### Balanced Strategy B — Adaptive Rule-based
+### Balanced Strategy B — Adaptive Rule-based (V5 execution corrections)
 - **1H trend:** EMA50/EMA200 และราคาปิดแท่ง 1H ที่สมบูรณ์ใช้ยืนยันทิศทาง
 - **15m entry:** คะแนนอย่างน้อย 5/6 จาก trend, EMA20, RSI, MACD, Volume และ ADX
 - **Regime filter:** UPTREND / DOWNTREND เท่านั้น; RANGE และ MIXED เป็น WAIT
 - **Risk:** Stop Loss = 1.5 ATR; Take Profit = Risk/Reward ที่ตั้งไว้
 - **Position sizing:** คำนวณจาก risk ต่อรายการและจำกัด notional exposure
-- **Execution model:** สัญญาณจากแท่งปิดเข้าแท่งถัดไปที่ราคาเปิดใน Backtest
+- **Execution model:** สัญญาณจากแท่งปิดเข้าแท่งถัดไปที่ราคาเปิดใน Backtest\n- **V5 anti-churn:** เข้าเฉพาะเมื่อสัญญาณเปลี่ยนจาก WAIT/ฝั่งตรงข้าม และพัก 4 แท่งหลังออก\n- **Intrabar sequencing:** ห้ามเปิดใหม่บนแท่งเดียวกับที่สถานะเดิมถูกปิด\n- **1H integrity:** ตัดแท่ง 1H สุดท้ายที่ยังไม่ปิดออกจากข้อมูลที่สร้างจาก CSV
 
 ### การทดสอบ
 - Train 70% และ OOS 30% แยก Backtest โดยเริ่มเงินจำลองใหม่ทั้งสองช่วง

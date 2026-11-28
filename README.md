@@ -1,4 +1,4 @@
-# AI Crypto Quant Analyst V4
+# AI Crypto Quant Analyst V5
 
 Educational crypto research dashboard using OKX public OHLCV data. It supports BTC, ETH, PI and HYPE where an active OKX market pair is available.
 
@@ -45,3 +45,11 @@ Timestamps should be ISO-8601 or pandas-readable. The app sorts timestamps and r
 - PI or HYPE may not have an active OKX spot pair. The app checks the available markets and reports an error rather than fabricating data.
 - Paper Trading is session-based and is not monitored or executed in the background. Download the log to preserve it.
 - This is educational software, not investment advice. No win rate or profit is guaranteed.
+
+
+## V5 execution corrections
+- Backtest entries require a fresh signal transition; persistent signals do not trigger repeated entries.
+- A trade that exits within a candle cannot be re-opened on that same candle.
+- A four-candle cooldown is applied after exits.
+- The final incomplete 1H candle aggregated from 15m CSV data is excluded.
+- These are execution-model corrections, not evidence of profitability. Re-test each coin and retain out-of-sample validation.
